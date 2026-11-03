@@ -3,15 +3,24 @@ from datetime import timedelta
 from django.contrib import admin, messages
 from django.contrib.admin import SimpleListFilter
 from django.core.exceptions import PermissionDenied
+from django.db.models import Prefetch
 from django.http import HttpResponse
 from django.shortcuts import render
 from django.urls import path
 from django.utils import timezone
+from django.utils.html import format_html, format_html_join
 from rest_framework.exceptions import ValidationError
+
+from apps.payments.admin.payement import (
+    _active_receipts_for_intent,
+    render_receipt_preview_html,
+)
+from apps.payments.models import PaymentIntent
 
 from apps.orders.admin.forms import BulkTrackingUploadForm
 from apps.orders.models import (
     Order,
+    OrderBundle,
     OrderItem,
     OrderStatus,
     OrderStatusHistory,
@@ -81,6 +90,22 @@ class OrderCreatedAtFilter(SimpleListFilter):
             }
 
 
+def toman(value):
+    return f"{int(value or 0):,}".replace(",", "،")
+
+
+def order_amount_rows(item_sum, bundle_sum, products_price, shipping_price, discount_amount, total_price):
+    """Readable toman lines for the order page. Does not recalculate the stored total."""
+    return (
+        ("کالاهای تکی", item_sum),
+        ("پک‌ها", bundle_sum),
+        ("جمع محصولات", products_price),
+        ("هزینه ارسال", shipping_price),
+        ("تخفیف", discount_amount),
+        ("مبلغ سفارش", total_price),
+    )
+
+
 class OrderItemInline(TabularInlinePaginated):
     model = OrderItem
     extra = 0
@@ -96,21 +121,71 @@ class OrderItemInline(TabularInlinePaginated):
         "original_unit_price",
         "unit_price",
         "total_price",
-        "order_bundle",
     )
-    readonly_fields = (
-        "variant",
-        "product_title",
-        "variant_sku",
-        "quantity",
-        "original_unit_price",
+    readonly_fields = fields
+    show_change_link = False
+    verbose_name = "کالا"
+    verbose_name_plural = "کالاهای تکی"
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+class OrderBundleInline(TabularInlinePaginated):
+    model = OrderBundle
+    extra = 0
+    per_page = 20
+    pagination_key = "orderbundle_page"
+    can_delete = False
+    fields = (
+        "title",
+        "product_label",
+        "units_per_pack",
+        "pack_count",
         "unit_price",
         "total_price",
-        "order_bundle",
     )
+    readonly_fields = fields
     show_change_link = False
-    verbose_name = "آیتم"
-    verbose_name_plural = "آیتم‌های سفارش"
+    verbose_name = "پک"
+    verbose_name_plural = "پک‌های سفارش"
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .select_related("variant", "variant__product")
+        )
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="محصول داخل پک")
+    def product_label(self, obj):
+        variant = obj.variant
+        if variant is None:
+            return "—"
+        product = getattr(variant, "product", None)
+        title = product.title if product is not None else str(variant)
+        sku = getattr(variant, "sku", "") or ""
+        volume = getattr(variant, "volume", 0) or 0
+        bits = [title]
+        if volume:
+            bits.append(f"{volume} میلی‌لیتر")
+        if sku:
+            bits.append(sku)
+        return " — ".join(bits)
+
+    @admin.display(description="تعداد کالا در هر پک")
+    def units_per_pack(self, obj):
+        return obj.bundle_quantity
+
+    @admin.display(description="تعداد پک")
+    def pack_count(self, obj):
+        return obj.quantity
 
 
 class OrderStatusHistoryInline(TabularInlinePaginated):
@@ -190,6 +265,8 @@ class OrderAdmin(admin.ModelAdmin):
         "customer_first_name",
         "customer_last_name",
         "unique_payable_display",
+        "payment_receipts",
+        "amount_breakdown",
         "created_at",
         "updated_at",
         "expires_at",
@@ -211,10 +288,19 @@ class OrderAdmin(admin.ModelAdmin):
                     "phone_number",
                     "customer_first_name",
                     "customer_last_name",
-                    "unique_payable_display",
                     "status",
                     "description",
                 ),
+            },
+        ),
+        (
+            "پرداخت و رسید",
+            {
+                "fields": (
+                    "unique_payable_display",
+                    "payment_receipts",
+                ),
+                "description": "مبلغ دقیقی که باید واریز شود و تصویر رسید همین سفارش.",
             },
         ),
         (
@@ -245,11 +331,16 @@ class OrderAdmin(admin.ModelAdmin):
             "مبالغ",
             {
                 "fields": (
+                    "amount_breakdown",
                     "products_price",
                     "shipping_price",
                     "discount",
                     "discount_amount",
                     "total_price",
+                ),
+                "description": (
+                    "جمع محصولات شامل کالاهای تکی و پک‌هاست. "
+                    "پک‌ها در جدول پایین، جدا از کالاهای تکی، دیده می‌شوند."
                 ),
             },
         ),
@@ -271,8 +362,12 @@ class OrderAdmin(admin.ModelAdmin):
 
     inlines = [
         OrderItemInline,
+        OrderBundleInline,
         OrderStatusHistoryInline,
     ]
+
+    class Media:
+        css = {"all": ("admin/css/gisoo_payment_receipt.css",)}
 
     actions = [
         "mark_preparing",
@@ -293,7 +388,14 @@ class OrderAdmin(admin.ModelAdmin):
 
     def get_queryset(self, request):
         queryset = super().get_queryset(request)
-        queryset = queryset.prefetch_related("payment_intents")
+        queryset = queryset.prefetch_related(
+            "items",
+            "bundles",
+            Prefetch(
+                "payment_intents",
+                queryset=PaymentIntent.objects.prefetch_related("receipts"),
+            ),
+        )
         return apply_status_priority_ordering(queryset)
 
     @admin.display(description="نام و نام خانوادگی")
@@ -316,6 +418,43 @@ class OrderAdmin(admin.ModelAdmin):
         rial = intent.payable_amount_rial
         toman = rial // 10
         return f"{rial:,} ریال ({toman:,} تومان)".replace(",", "،")
+
+    @admin.display(description="ریز مبلغ")
+    def amount_breakdown(self, obj):
+        if obj is None or not obj.pk:
+            return "—"
+        item_sum = sum(item.total_price for item in obj.items.all())
+        bundle_sum = sum(bundle.total_price for bundle in obj.bundles.all())
+        rows = order_amount_rows(
+            item_sum,
+            bundle_sum,
+            obj.products_price,
+            obj.shipping_price,
+            obj.discount_amount,
+            obj.total_price,
+        )
+        return format_html(
+            '<div style="display:grid;gap:4px;line-height:1.9;max-width:420px">{}</div>',
+            format_html_join(
+                "",
+                "<div><span>{}:</span> <strong>{} تومان</strong></div>",
+                ((label, toman(amount)) for label, amount in rows),
+            ),
+        )
+
+    @admin.display(description="رسید پرداخت")
+    def payment_receipts(self, obj):
+        if obj is None or not obj.pk:
+            return "—"
+        intents = list(obj.payment_intents.all())
+        if not intents:
+            return "پرداختی برای این سفارش ثبت نشده."
+        intent = max(intents, key=lambda item: item.id)
+        return format_html(
+            "<p>وضعیت پرداخت: <strong>{}</strong></p>{}",
+            intent.get_status_display(),
+            render_receipt_preview_html(_active_receipts_for_intent(intent)),
+        )
 
     def get_urls(self):
         urls = super().get_urls()
