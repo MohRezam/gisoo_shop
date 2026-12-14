@@ -184,8 +184,12 @@ class ProductListSerializer(
             [],
         )
 
-        if images:
-            return images[0].image.url
+        for image in images:
+            if image.image:
+                try:
+                    return image.image.url
+                except ValueError:
+                    continue
 
         return None
 
